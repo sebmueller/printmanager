@@ -1,5 +1,6 @@
 ﻿import io
 import json
+import lzma
 import os
 import re
 import shutil
@@ -8,6 +9,9 @@ import subprocess
 import tempfile
 import uuid
 import zipfile
+import zlib
+from collections import deque
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -24,8 +28,14 @@ STATUS_IDX = {s: i for i, s in enumerate(STATUSES)}
 PRINTED_IDX = STATUS_IDX["gedruckt"]
 
 ERRORS = {
+    "object_required": ("Ein JSON-Objekt ist erforderlich.", "A JSON object is required."),
+    "integer_required": ("Eine positive Ganzzahl bis 2147483647 ist erforderlich.", "A positive integer up to 2147483647 is required."),
+    "link_cycle": ("Unterprojekte dürfen keinen Zyklus bilden.", "Subprojects must not form a cycle."),
+    "demand_limit": ("Der Gesamtbedarf überschreitet die sichere Ganzzahlgrenze.", "Total demand exceeds the safe integer limit."),
+    "invalid_links": ("Ungültige Projektverknüpfungen im Import.", "Invalid project links in import."),
     "name_required": ("Name fehlt", "Name is required"),
     "invalid_status": ("Ungültiger Status", "Invalid status"),
+    "nothing_to_do": ("Keine Änderung angegeben.", "No change requested."),
     "copies_min": ("Kopien müssen >= 1 sein", "Copies must be >= 1"),
     "copies_below_printed": ("Die Kopienanzahl kann nicht kleiner als die bereits gedruckte Anzahl sein.",
                              "Total copies cannot be less than the number already printed."),
@@ -43,6 +53,17 @@ ERRORS = {
     "project_exists": ("Ein Projekt mit dem Namen \"{name}\" existiert bereits.",
                        "A project named \"{name}\" already exists."),
     "no_file": ("Keine Datei übergeben", "No file provided"),
+    "nothing_importable": ("Keine importierbare Datei gefunden", "No importable files found"),
+    "batch_invalid": ("Projekt und Kopien müssen gültige positive Ganzzahlen sein.",
+                      "Project and copies must be valid positive integers."),
+    "batch_limit": ("Importlimit überschritten: maximal 200 Dateien, 2000 ZIP-Einträge, 8 MiB ZIP-Metadaten, 128 MiB pro Modell, 512 MiB entpackt und Kompressionsverhältnis 200:1; kein ZIP64.",
+                    "Import limit exceeded: at most 200 files, 2000 ZIP entries, 8 MiB ZIP metadata, 128 MiB per model, 512 MiB expanded and compression ratio 200:1; no ZIP64."),
+    "batch_bad_zip": ("Beschädigte oder nicht unterstützte ZIP-Datei", "Corrupt or unsupported ZIP file"),
+    "batch_bad_entry": ("Beschädigter, verschlüsselter oder nicht unterstützter ZIP-Eintrag",
+                        "Corrupt, encrypted or unsupported ZIP entry"),
+    "batch_zip_no_models": ("ZIP enthält keine STL/3MF-Dateien", "ZIP contains no STL/3MF files"),
+    "batch_unsupported": ("Nicht unterstützter Dateityp", "Unsupported file type"),
+    "batch_empty": ("Leere Datei", "Empty file"),
     "path_missing": ("Pfad existiert nicht: {path}", "Path does not exist: {path}"),
     "bad_zip": ("Ungültige ZIP-Datei (manifest.json fehlt oder ist beschädigt)",
                 "Invalid ZIP file (manifest.json missing or corrupt)"),
@@ -248,6 +269,15 @@ CREATE TABLE IF NOT EXISTS projects (
     archived INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS project_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    child_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    quantity INTEGER NOT NULL CHECK(typeof(quantity) = 'integer' AND quantity > 0),
+    UNIQUE(parent_id, child_id),
+    CHECK(parent_id != child_id)
+);
+CREATE INDEX IF NOT EXISTS project_links_child ON project_links(child_id);
 CREATE TABLE IF NOT EXISTS spools (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     material TEXT NOT NULL DEFAULT 'PLA',
@@ -300,7 +330,16 @@ def close_db(exc):
 
 
 def init_db():
-    with sqlite3.connect(DB_PATH) as db:
+    with closing(sqlite3.connect(DB_PATH)) as db, db:
+        db.row_factory = sqlite3.Row
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        legacy_links = []
+        if version < 1:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "project_links" in tables:
+                legacy_links = [(r[0], r[1], r[2]) for r in db.execute(
+                    "SELECT parent_id, child_id, quantity FROM project_links ORDER BY parent_id, child_id")]
+                db.execute("DROP TABLE project_links")
         db.executescript(SCHEMA)
         spool_cols = [r[1] for r in db.execute("PRAGMA table_info(spools)").fetchall()]
         if "count" not in spool_cols:
@@ -317,6 +356,24 @@ def init_db():
             db.execute("ALTER TABLE projects ADD COLUMN runs INTEGER NOT NULL DEFAULT 1")
         if "archived" not in project_cols:
             db.execute("ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        if version < 1:
+            if legacy_links:
+                db.executemany("INSERT INTO project_links (parent_id, child_id, quantity) VALUES (?,?,?)",
+                               [(p, c, q) for p, c, q in legacy_links if p != c])
+            for parent_id, child_id, quantity in legacy_links:
+                if parent_id == child_id:
+                    continue
+                if not db.execute("SELECT 1 FROM projects WHERE id = ?", (parent_id,)).fetchone() \
+                        or not db.execute("SELECT 1 FROM projects WHERE id = ?", (child_id,)).fetchone():
+                    db.execute("DELETE FROM project_links WHERE parent_id = ? AND child_id = ?",
+                               (parent_id, child_id))
+                    continue
+                instance_id = copy_project_tree(db, child_id)
+                db.execute("UPDATE project_links SET child_id = ? WHERE parent_id = ? AND child_id = ?",
+                           (instance_id, parent_id, child_id))
+            if legacy_links:
+                normalize_all_parts(db)
+            db.execute("PRAGMA user_version = 1")
 
 
 def now():
@@ -327,13 +384,203 @@ def row_to_dict(row):
     return {k: row[k] for k in row.keys()}
 
 
+def unique_project_name(db, base):
+    name, suffix = base, 1
+    while db.execute("SELECT 1 FROM projects WHERE name = ? COLLATE NOCASE", (name,)).fetchone():
+        suffix += 1
+        name = f"{base} ({suffix})"
+    return name
+
+
+def copy_project_tree(db, source_id):
+    copies = {}
+    pending = [source_id]
+    while pending:
+        source = pending.pop()
+        if source in copies:
+            continue
+        src = db.execute("SELECT * FROM projects WHERE id = ?", (source,)).fetchone()
+        cur = db.execute(
+            "INSERT INTO projects (name, description, notes, url, runs, archived, created_at) VALUES (?,?,?,?,?,0,?)",
+            (unique_project_name(db, src["name"]), src["description"], src["notes"], src["url"],
+             src["runs"], now()),
+        )
+        new_id = cur.lastrowid
+        copies[source] = new_id
+        for part in db.execute("SELECT * FROM parts WHERE project_id = ? ORDER BY id", (source,)).fetchall():
+            db.execute(
+                """INSERT INTO parts (project_id, name, copies, copies_printed, status, time_min, filament_g,
+                   file_path, web_url, file_name, file_stored, file_size, priority, queue_pos,
+                   spool_id, spool_booked_g, notes, created_at, done_at)
+                   VALUES (?,?,?,0,'geplant',?,?,?,?,?,?,?,0,NULL,NULL,0,?,?,NULL)""",
+                (new_id, part["name"], part["copies"], part["time_min"], part["filament_g"],
+                 part["file_path"], part["web_url"], part["file_name"], part["file_stored"],
+                 part["file_size"], part["notes"], now()),
+            )
+        for edge in db.execute("SELECT child_id FROM project_links WHERE parent_id = ?", (source,)).fetchall():
+            if edge["child_id"] not in copies:
+                pending.append(edge["child_id"])
+    for source, new_id in copies.items():
+        for edge in db.execute(
+                "SELECT child_id, quantity FROM project_links WHERE parent_id = ?", (source,)).fetchall():
+            db.execute("INSERT INTO project_links (parent_id, child_id, quantity) VALUES (?,?,?)",
+                       (new_id, copies[edge["child_id"]], edge["quantity"]))
+    return copies[source_id]
+
+
+MAX_DEMAND = 2**53 - 1
+
+
+def json_object():
+    data = request.get_json(force=True)
+    if not isinstance(data, dict):
+        abort(400, terr("object_required"))
+    return data
+
+
+def positive_integer(value):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        abort(400, terr("integer_required"))
+    if isinstance(value, str) and not re.fullmatch(r"[0-9]+", value):
+        abort(400, terr("integer_required"))
+    try:
+        number = int(value)
+    except ValueError:
+        abort(400, terr("integer_required"))
+    if not 1 <= number <= 2**31 - 1:
+        abort(400, terr("integer_required"))
+    return number
+
+
+def project_graph(db):
+    projects = {r["id"]: row_to_dict(r) for r in db.execute("SELECT * FROM projects")}
+    links = [row_to_dict(r) for r in db.execute("SELECT * FROM project_links ORDER BY parent_id, child_id")]
+    children = {pid: [] for pid in projects}
+    parents = {pid: [] for pid in projects}
+    for link in links:
+        children[link["parent_id"]].append(link)
+        parents[link["child_id"]].append(link)
+    pending = {pid: len(parents[pid]) for pid in projects}
+    ready = deque(pid for pid in projects if not pending[pid])
+    multiplier = {pid: 0 for pid in projects}
+    demand = {pid: 0 for pid in projects}
+    order = []
+    while ready:
+        pid = ready.popleft()
+        order.append(pid)
+        pr = projects[pid]
+        incoming = sum(multiplier[e["parent_id"]] * e["quantity"] for e in parents[pid]) if parents[pid] else 1
+        multiplier[pid] = 0 if pr["archived"] else incoming
+        demand[pid] = pr["runs"] * multiplier[pid]
+        if demand[pid] > MAX_DEMAND:
+            abort(400, terr("demand_limit"))
+        for edge in children[pid]:
+            child = edge["child_id"]
+            pending[child] -= 1
+            if not pending[child]:
+                ready.append(child)
+    if len(order) != len(projects):
+        abort(400, terr("link_cycle"))
+    for part in db.execute("SELECT project_id, copies FROM parts"):
+        if part["copies"] * demand[part["project_id"]] > MAX_DEMAND:
+            abort(400, terr("demand_limit"))
+    return projects, children, parents, demand
+
+
+def descendant_ids(children, pid):
+    found, pending = set(), [pid]
+    while pending:
+        current = pending.pop()
+        if current in found:
+            continue
+        found.add(current)
+        pending.extend(e["child_id"] for e in children[current])
+    return found
+
+
+def descendant_project_ids(db, pid):
+    found, pending = {pid}, [pid]
+    while pending:
+        current = pending.pop()
+        for row in db.execute("SELECT child_id FROM project_links WHERE parent_id = ?", (current,)).fetchall():
+            if row["child_id"] not in found:
+                found.add(row["child_id"])
+                pending.append(row["child_id"])
+    return found
+
+
+def delete_project_subtree(db, pid):
+    ids = sorted(descendant_project_ids(db, pid))
+    marks = ",".join("?" * len(ids))
+    file_rows = db.execute(
+        f"SELECT file_stored FROM parts WHERE project_id IN ({marks}) AND file_stored != ''", ids).fetchall()
+    db.execute(f"DELETE FROM project_links WHERE parent_id IN ({marks}) OR child_id IN ({marks})", ids + ids)
+    db.execute(f"DELETE FROM parts WHERE project_id IN ({marks})", ids)
+    db.execute(f"DELETE FROM projects WHERE id IN ({marks})", ids)
+    return [r["file_stored"] for r in file_rows]
+
+
+def purge_unreferenced_files(db, stored_names):
+    for stored in stored_names:
+        if not db.execute("SELECT 1 FROM parts WHERE file_stored = ?", (stored,)).fetchone():
+            (FILES_DIR / stored).unlink(missing_ok=True)
+
+
 def required_copies(part, runs):
-    return max(1, int(part["copies"] or 1)) * max(1, int(runs or 1))
+    result = max(1, int(part["copies"] or 1)) * runs
+    if result > MAX_DEMAND:
+        abort(400, terr("demand_limit"))
+    return result
 
 
 def project_runs(db, project_id):
-    row = db.execute("SELECT runs FROM projects WHERE id = ?", (project_id,)).fetchone()
-    return max(1, int(row["runs"] or 1)) if row else 1
+    return project_graph(db)[3].get(project_id, 0)
+
+
+def compute_part_status(db, part, new_status, runs, required=None):
+    if required is None:
+        required = required_copies(part, runs)
+    printed = part["copies_printed"]
+    if new_status != part["status"]:
+        if STATUS_IDX[new_status] >= PRINTED_IDX:
+            printed = max(printed, required)
+        elif STATUS_IDX[part["status"]] >= PRINTED_IDX:
+            printed = 0
+    queue_pos = part["queue_pos"]
+    if new_status == "queue" and part["status"] != "queue":
+        m = db.execute("SELECT COALESCE(MAX(queue_pos), 0) m FROM parts").fetchone()
+        queue_pos = m["m"] + 1
+    elif new_status != "queue":
+        queue_pos = None
+    done_at = part["done_at"]
+    if required > 0 and printed >= required and not done_at:
+        done_at = now()
+    elif required == 0 or printed < required:
+        done_at = None
+    return printed, queue_pos, done_at
+
+
+def apply_part_status(db, part, new_status, runs):
+    printed, queue_pos, done_at = compute_part_status(db, part, new_status, runs)
+    db.execute(
+        "UPDATE parts SET status=?, copies_printed=?, queue_pos=?, done_at=? WHERE id=?",
+        (new_status, printed, queue_pos, done_at, part["id"]),
+    )
+
+
+def apply_part_spool(db, part, new_spool_id):
+    old_booked = part["spool_booked_g"] or 0.0
+    if part["spool_id"] == new_spool_id:
+        return
+    if part["spool_id"] and old_booked:
+        apply_booking(db, part["spool_id"], -old_booked)
+    if new_spool_id and old_booked:
+        apply_booking(db, new_spool_id, old_booked)
+    new_booked = old_booked if new_spool_id else 0.0
+    db.execute(
+        "UPDATE parts SET spool_id=?, spool_booked_g=? WHERE id=?",
+        (new_spool_id, round(max(0.0, new_booked), 3), part["id"]),
+    )
 
 
 def normalize_project_parts(db, project_id, runs):
@@ -341,8 +588,11 @@ def normalize_project_parts(db, project_id, runs):
     max_pos = db.execute("SELECT COALESCE(MAX(queue_pos), 0) m FROM parts").fetchone()["m"]
     for p in parts:
         required = required_copies(p, runs)
-        if p["copies_printed"] >= required:
+        if required == 0:
             if p["status"] == "queue":
+                db.execute("UPDATE parts SET status='geplant', queue_pos=NULL, done_at=NULL WHERE id=?", (p["id"],))
+        elif p["copies_printed"] >= required:
+            if p["status"] in ("geplant", "queue"):
                 db.execute(
                     "UPDATE parts SET status='gedruckt', queue_pos=NULL, done_at=COALESCE(done_at, ?) WHERE id=?",
                     (now(), p["id"]),
@@ -353,6 +603,54 @@ def normalize_project_parts(db, project_id, runs):
                 "UPDATE parts SET status='queue', queue_pos=?, done_at=NULL WHERE id=?",
                 (max_pos, p["id"]),
             )
+
+
+def normalize_all_parts(db):
+    for pid, runs in project_graph(db)[3].items():
+        normalize_project_parts(db, pid, runs)
+
+
+def part_with_demand(row, demand):
+    part = row_to_dict(row)
+    part["effective_runs"] = demand[part["project_id"]]
+    part["required_copies"] = required_copies(part, part["effective_runs"])
+    return part
+
+
+def part_totals(parts, demand):
+    totals = dict.fromkeys(("parts_count", "copies_total", "copies_done", "time_open", "time_total", "filament_total", "filament_open"), 0)
+    for part in parts:
+        required = required_copies(part, demand[part["project_id"]])
+        done = min(part["copies_printed"], required)
+        totals["parts_count"] += 1
+        totals["copies_total"] += required
+        totals["copies_done"] += done
+        totals["time_total"] += required * part["time_min"]
+        totals["time_open"] += (required - done) * part["time_min"]
+        totals["filament_total"] += required * part["filament_g"]
+        totals["filament_open"] += (required - done) * part["filament_g"]
+    return totals
+
+
+def project_details(db):
+    projects, children, parents, demand = project_graph(db)
+    parts = [row_to_dict(r) for r in db.execute("SELECT * FROM parts")]
+    aggregates = {}
+    for pid in projects:
+        aggregates[pid] = part_totals((p for p in parts if p["project_id"] in descendant_ids(children, pid)), demand)
+    result = {}
+    for pid, pr in projects.items():
+        own = part_totals((p for p in parts if p["project_id"] == pid), demand)
+        result[pid] = {**pr, **aggregates[pid], "own_totals": own, "effective_runs": demand[pid],
+                       "children": [{"link_id": e["id"], "child_id": e["child_id"], "quantity": e["quantity"],
+                                     "name": projects[e["child_id"]]["name"],
+                                     "archived": projects[e["child_id"]]["archived"],
+                                     "effective_runs": demand[e["child_id"]], **aggregates[e["child_id"]]}
+                                    for e in children[pid]],
+                       "parents": [{"link_id": e["id"], "parent_id": e["parent_id"], "quantity": e["quantity"],
+                                    "name": projects[e["parent_id"]]["name"],
+                                    "archived": projects[e["parent_id"]]["archived"]} for e in parents[pid]]}
+    return result
 
 
 # ---------------------------------------------------------------- helpers
@@ -415,6 +713,66 @@ def save_upload(file):
     return stored, safe_filename(Path(file.filename).stem) + ext, dest.stat().st_size
 
 
+BATCH_MAX_FILES = 200
+BATCH_MAX_ENTRIES = 2000
+BATCH_MAX_FILE_BYTES = 128 * 1024 * 1024
+BATCH_MAX_TOTAL_BYTES = 512 * 1024 * 1024
+BATCH_MAX_RATIO = 200
+BATCH_MAX_ZIP_METADATA_BYTES = 8 * 1024 * 1024
+
+
+def check_batch_zip(stream, entry_count):
+    stream.seek(0, os.SEEK_END)
+    size = stream.tell()
+    stream.seek(max(0, size - 65577))
+    tail = stream.read(65577)
+    end = tail.rfind(b"PK\x05\x06")
+    if end < 0 or len(tail) - end < 22:
+        raise zipfile.BadZipFile
+    count = int.from_bytes(tail[end + 10:end + 12], "little")
+    metadata_size = int.from_bytes(tail[end + 12:end + 16], "little")
+    if (entry_count + count > BATCH_MAX_ENTRIES
+            or metadata_size > BATCH_MAX_ZIP_METADATA_BYTES
+            or (end >= 20 and tail[end - 20:end - 16] == b"PK\x06\x07")):
+        abort(413, terr("batch_limit"))
+    stream.seek(0)
+
+
+def save_batch_stream(stream, original_name, paths, budget):
+    base = original_name.replace("\\", "/").rsplit("/", 1)[-1]
+    ext = Path(base).suffix
+    stored = f"{uuid.uuid4().hex}{ext}"
+    dest = FILES_DIR / stored
+    paths.append(dest)
+    size = 0
+    with dest.open("xb") as output:
+        while True:
+            try:
+                chunk = stream.read(64 * 1024)
+            except (OSError, lzma.LZMAError) as exc:
+                if isinstance(stream, zipfile.ZipExtFile):
+                    raise zipfile.BadZipFile(str(exc)) from exc
+                raise
+            if not chunk:
+                break
+            size += len(chunk)
+            budget[0] += len(chunk)
+            if size > BATCH_MAX_FILE_BYTES or budget[0] > BATCH_MAX_TOTAL_BYTES:
+                abort(413, terr("batch_limit"))
+            output.write(chunk)
+    return stored, safe_filename(Path(base).stem) + ext, size
+
+
+def insert_imported_part(db, project_id, name, copies, file_stored, file_name, file_size):
+    cur = db.execute(
+        """INSERT INTO parts (project_id, name, copies, copies_printed, status,
+           file_name, file_stored, file_size, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (project_id, name, copies, 0, "geplant", file_name, file_stored, file_size, now()),
+    )
+    return cur.lastrowid
+
+
 # ---------------------------------------------------------------- static
 
 @app.get("/")
@@ -428,38 +786,27 @@ def index():
 def list_projects():
     include_archived = request.args.get("include_archived") == "1"
     only_archived = request.args.get("archived") == "1"
-    where = ""
-    if only_archived:
-        where = " WHERE p.archived = 1"
-    elif not include_archived:
-        where = " WHERE COALESCE(p.archived, 0) = 0"
-    rows = get_db().execute(
-        f"""
-        SELECT p.*,
-               COUNT(pt.id) AS parts_count,
-               COALESCE(SUM(pt.copies * p.runs), 0) AS copies_total,
-               COALESCE(SUM(MIN(pt.copies_printed, pt.copies * p.runs)), 0) AS copies_done,
-               COALESCE(SUM((pt.copies * p.runs - MIN(pt.copies_printed, pt.copies * p.runs)) * pt.time_min), 0) AS time_open,
-               COALESCE(SUM(pt.time_min * pt.copies * p.runs), 0) AS time_total,
-               COALESCE(SUM(pt.filament_g * pt.copies * p.runs), 0) AS filament_total,
-               COALESCE(SUM((pt.copies * p.runs - MIN(pt.copies_printed, pt.copies * p.runs)) * pt.filament_g), 0) AS filament_open
-        FROM projects p LEFT JOIN parts pt ON pt.project_id = p.id{where}
-        GROUP BY p.id ORDER BY p.created_at DESC
-        """
-    ).fetchall()
-    return jsonify([row_to_dict(r) for r in rows])
+    everything = request.args.get("all") == "1"
+    projects = list(project_details(get_db()).values())
+    if everything:
+        selected = projects
+    elif only_archived:
+        selected = [p for p in projects if p["archived"]]
+    else:
+        selected = [p for p in projects if not p["parents"] and (include_archived or not p["archived"])]
+    return jsonify(sorted(selected, key=lambda p: (p["created_at"], p["id"]), reverse=True))
 
 
 @app.post("/api/projects")
 def create_project():
-    data = request.get_json(force=True)
+    data = json_object()
     name = (data.get("name") or "").strip()
     if not name:
         abort(400, terr("name_required"))
     db = get_db()
     if db.execute("SELECT 1 FROM projects WHERE name = ? COLLATE NOCASE", (name,)).fetchone():
         abort(409, terr("project_exists", name=name))
-    runs = max(1, int(data.get("runs") or 1))
+    runs = positive_integer(data.get("runs", 1))
     cur = db.execute(
         "INSERT INTO projects (name, description, notes, url, runs, archived, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (name, data.get("description", ""), data.get("notes", ""), data.get("url", ""), runs,
@@ -472,8 +819,9 @@ def create_project():
 
 @app.put("/api/projects/<int:pid>")
 def update_project(pid):
-    data = request.get_json(force=True)
+    data = json_object()
     db = get_db()
+    db.execute("BEGIN IMMEDIATE")
     row = db.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
     if not row:
         abort(404)
@@ -483,30 +831,28 @@ def update_project(pid):
     if name.lower() != row["name"].lower() and db.execute(
             "SELECT 1 FROM projects WHERE name = ? COLLATE NOCASE AND id != ?", (name, pid)).fetchone():
         abort(409, terr("project_exists", name=name))
-    runs = max(1, int(data.get("runs", row["runs"]) or 1))
+    runs = positive_integer(data.get("runs", row["runs"]))
     archived = 1 if data.get("archived", row["archived"]) in (1, True, "1", "true") else 0
     db.execute(
         "UPDATE projects SET name = ?, description = ?, notes = ?, url = ?, runs = ?, archived = ? WHERE id = ?",
         (name, data.get("description", row["description"]),
          data.get("notes", row["notes"]), data.get("url", row["url"]), runs, archived, pid),
     )
-    normalize_project_parts(db, pid, runs)
+    normalize_all_parts(db)
     db.commit()
-    return jsonify(row_to_dict(db.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()))
+    return jsonify(project_details(db)[pid])
 
 
 @app.delete("/api/projects/<int:pid>")
 def delete_project(pid):
     db = get_db()
-    # Zugehörige Dateien aufräumen
-    rows = db.execute("SELECT file_stored FROM parts WHERE project_id = ? AND file_stored != ''", (pid,)).fetchall()
-    for r in rows:
-        f = FILES_DIR / r["file_stored"]
-        if f.exists():
-            f.unlink()
-    db.execute("DELETE FROM parts WHERE project_id = ?", (pid,))
-    db.execute("DELETE FROM projects WHERE id = ?", (pid,))
+    db.execute("BEGIN IMMEDIATE")
+    if not db.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone():
+        abort(404)
+    stored_files = delete_project_subtree(db, pid)
+    normalize_all_parts(db)
     db.commit()
+    purge_unreferenced_files(db, stored_files)
     return jsonify({"ok": True})
 
 
@@ -515,7 +861,78 @@ def get_project(pid):
     row = get_db().execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
     if not row:
         abort(404)
-    return jsonify(row_to_dict(row))
+    return jsonify(project_details(get_db())[pid])
+
+
+@app.post("/api/projects/<int:pid>/subprojects")
+def add_subproject(pid):
+    data = json_object()
+    source_id = positive_integer(data.get("source_id"))
+    quantity = positive_integer(data.get("quantity", 1))
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    for project_id in (pid, source_id):
+        if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+            abort(404, terr("project_missing"))
+    instance_id = copy_project_tree(db, source_id)
+    db.execute("INSERT INTO project_links (parent_id, child_id, quantity) VALUES (?,?,?)",
+               (pid, instance_id, quantity))
+    normalize_all_parts(db)
+    db.commit()
+    return jsonify(project_details(db)[pid]), 201
+
+
+@app.route("/api/projects/<int:pid>/subprojects/<int:link_id>", methods=["PUT", "DELETE"])
+def change_subproject(pid, link_id):
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    link = db.execute("SELECT * FROM project_links WHERE id = ? AND parent_id = ?", (link_id, pid)).fetchone()
+    if not link:
+        abort(404)
+    stored_files = []
+    if request.method == "DELETE":
+        stored_files = delete_project_subtree(db, link["child_id"])
+    else:
+        data = json_object()
+        db.execute("UPDATE project_links SET quantity=? WHERE id=?",
+                   (positive_integer(data.get("quantity")), link_id))
+    normalize_all_parts(db)
+    db.commit()
+    purge_unreferenced_files(db, stored_files)
+    return jsonify(project_details(db)[pid])
+
+
+@app.post("/api/projects/<int:pid>/tree-bulk")
+def tree_bulk_update(pid):
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    if not db.execute("SELECT 1 FROM projects WHERE id = ?", (pid,)).fetchone():
+        abort(404, terr("project_missing"))
+    data = json_object()
+    status = data.get("status")
+    spool_raw = data.get("spool_id")
+    if status is not None and status not in STATUSES:
+        abort(400, terr("invalid_status"))
+    spool_id = positive_integer(spool_raw) if spool_raw is not None else None
+    if spool_id is not None and not db.execute("SELECT 1 FROM spools WHERE id = ?", (spool_id,)).fetchone():
+        abort(404, terr("project_missing"))
+    if status is None and spool_id is None:
+        abort(400, terr("nothing_to_do"))
+    changed = 0
+    for project_id in sorted(descendant_project_ids(db, pid)):
+        runs = project_runs(db, project_id)
+        for part in db.execute("SELECT * FROM parts WHERE project_id = ?", (project_id,)).fetchall():
+            touched = False
+            if status is not None and part["status"] != status:
+                apply_part_status(db, part, status, runs)
+                touched = True
+            if spool_id is not None and part["spool_id"] != spool_id:
+                apply_part_spool(db, part, spool_id)
+                touched = True
+            changed += 1 if touched else 0
+    normalize_all_parts(db)
+    db.commit()
+    return jsonify({"changed": changed})
 
 
 # ---------------------------------------------------------------- parts
@@ -544,28 +961,40 @@ def list_parts():
         q += " WHERE " + " AND ".join(conds)
     order = ("CASE WHEN p.queue_pos IS NULL THEN 1 ELSE 0 END, p.queue_pos, p.priority DESC, p.id"
              if status == "queue" else "p.priority DESC, p.id")
-    rows = get_db().execute(q + " ORDER BY " + order, args).fetchall()
-    return jsonify([row_to_dict(r) for r in rows])
+    db = get_db()
+    rows = db.execute(q + " ORDER BY " + order, args).fetchall()
+    demand = project_graph(db)[3]
+    parts = [part_with_demand(r, demand) for r in rows]
+    if status == "queue":
+        parts = [p for p in parts if p["required_copies"] > p["copies_printed"]]
+    return jsonify(parts)
 
 
 def validate_part(data, current=None):
     if "status" in data and data["status"] not in STATUSES:
         abort(400, terr("invalid_status"))
-    if "copies" in data and int(data["copies"] or 1) < 1:
-        abort(400, terr("copies_min"))
+    if "copies" in data:
+        positive_integer(data["copies"])
 
 
 @app.post("/api/parts")
 def create_part():
     data = request.form if request.form else (request.get_json(silent=True) or {})
+    if not isinstance(data, dict):
+        abort(400, terr("object_required"))
     validate_part(data)
-    project_id = int(data.get("project_id") or 0)
+    project_id = positive_integer(data.get("project_id"))
     db = get_db()
+    db.execute("BEGIN IMMEDIATE")
     if not db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone():
         abort(400, terr("project_missing"))
     name = safe_filename(data.get("name") or "Teil")
-    copies = max(1, int(data.get("copies") or 1))
+    copies = positive_integer(data.get("copies", 1))
+    runs = project_runs(db, project_id)
+    required_copies({"copies": copies}, runs)
     status = data.get("status") or "geplant"
+    if status == "queue" and not runs:
+        status = "geplant"
     file_stored, file_name, file_size = "", "", 0
     if "file" in request.files and request.files["file"].filename:
         file_stored, file_name, file_size = save_upload(request.files["file"])
@@ -594,7 +1023,107 @@ def create_part():
         apply_booking(db, part["spool_id"], amount)
         db.execute("UPDATE parts SET spool_booked_g = ? WHERE id = ?", (amount, cur.lastrowid))
     db.commit()
-    return jsonify(row_to_dict(db.execute("SELECT * FROM parts WHERE id = ?", (cur.lastrowid,)).fetchone())), 201
+    return jsonify(part_with_demand(db.execute("SELECT * FROM parts WHERE id = ?", (cur.lastrowid,)).fetchone(), project_graph(db)[3])), 201
+
+
+@app.post("/api/parts/batch")
+def create_parts_batch():
+    data = request.form
+    try:
+        project_id = int(data.get("project_id") or 0)
+        copies = int(data.get("copies") or 1)
+        if not 0 < project_id <= 2**63 - 1 or not 0 < copies <= 2**31 - 1:
+            raise ValueError
+    except ValueError:
+        abort(400, terr("batch_invalid"))
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    if not db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone():
+        abort(400, terr("project_missing"))
+    required_copies({"copies": copies}, project_runs(db, project_id))
+    uploads = [f for f in request.files.getlist("files") if f and f.filename]
+    if not uploads:
+        abort(400, terr("no_file"))
+    if len(uploads) > BATCH_MAX_FILES:
+        abort(413, terr("batch_limit"))
+    created, skipped, paths = [], [], []
+    budget = [0]
+    entry_count = 0
+    file_count = 0
+
+    def skip(name, reason):
+        skipped.append({"name": name, "reason": reason, "message": terr("batch_" + reason)})
+
+    def add(stored, file_name, size):
+        if not size:
+            paths[-1].unlink()
+            skip(file_name, "empty")
+            return
+        part_id = insert_imported_part(
+            db, project_id, safe_filename(Path(file_name).stem), copies, stored, file_name, size)
+        created.append({"id": part_id, "name": file_name})
+
+    try:
+        for upload in uploads:
+            ext = Path(upload.filename).suffix.lower()
+            if ext in (".stl", ".3mf"):
+                file_count += 1
+                if file_count > BATCH_MAX_FILES:
+                    abort(413, terr("batch_limit"))
+                add(*save_batch_stream(upload.stream, upload.filename, paths, budget))
+            elif ext == ".zip":
+                try:
+                    check_batch_zip(upload.stream, entry_count)
+                    archive = zipfile.ZipFile(upload.stream)
+                except (zipfile.BadZipFile, NotImplementedError, ValueError):
+                    skip(upload.filename, "bad_zip")
+                    continue
+                with archive:
+                    entry_count += len(archive.infolist())
+                    if entry_count > BATCH_MAX_ENTRIES:
+                        abort(413, terr("batch_limit"))
+                    entries = [i for i in archive.infolist()
+                               if not i.is_dir() and i.filename.lower().endswith((".stl", ".3mf"))]
+                    file_count += len(entries)
+                    if file_count > BATCH_MAX_FILES:
+                        abort(413, terr("batch_limit"))
+                    if not entries:
+                        skip(upload.filename, "zip_no_models")
+                    for entry in entries:
+                        name = f"{upload.filename}: {entry.filename}"
+                        if (entry.file_size > BATCH_MAX_FILE_BYTES
+                                or entry.file_size + budget[0] > BATCH_MAX_TOTAL_BYTES
+                                or entry.file_size > max(1, entry.compress_size) * BATCH_MAX_RATIO):
+                            abort(413, terr("batch_limit"))
+                        if entry.flag_bits & 1:
+                            skip(name, "bad_entry")
+                            continue
+                        start = len(paths)
+                        try:
+                            with archive.open(entry) as stream:
+                                saved = save_batch_stream(stream, entry.filename, paths, budget)
+                        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, ValueError, zlib.error):
+                            for path in paths[start:]:
+                                path.unlink(missing_ok=True)
+                            skip(name, "bad_entry")
+                        else:
+                            add(*saved)
+            else:
+                skip(upload.filename, "unsupported")
+        if not created:
+            details = "; ".join(f"{s['name']}: {s['message']}" for s in skipped[:3])
+            db.rollback()
+            return jsonify({"error": terr("nothing_importable") + ": " + details,
+                            "created": [], "skipped": skipped}), 400
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        finally:
+            for path in paths:
+                path.unlink(missing_ok=True)
+        raise
+    return jsonify({"created": created, "skipped": skipped}), 201
 
 
 @app.get("/api/parts/<int:pid>")
@@ -606,21 +1135,22 @@ def get_part(pid):
         "LEFT JOIN spools s ON s.id = p.spool_id WHERE p.id = ?", (pid,)).fetchone()
     if not row:
         abort(404)
-    return jsonify(row_to_dict(row))
+    return jsonify(part_with_demand(row, project_graph(get_db())[3]))
 
 
 @app.put("/api/parts/<int:pid>")
 def update_part(pid):
     db = get_db()
+    db.execute("BEGIN IMMEDIATE")
     part = db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()
     if not part:
         abort(404)
-    data = request.get_json(force=True)
+    data = json_object()
     validate_part(data, part)
     merged = {k: data.get(k, part[k]) for k in
               ["name", "copies", "status", "time_min", "filament_g", "file_path",
                "web_url", "priority", "spool_id", "notes"]}
-    merged["copies"] = max(1, int(merged["copies"] or 1))
+    merged["copies"] = positive_integer(merged["copies"])
     merged["time_min"] = float(merged["time_min"] or 0)
     merged["filament_g"] = float(merged["filament_g"] or 0)
     merged["priority"] = int(merged["priority"] or 0)
@@ -630,26 +1160,7 @@ def update_part(pid):
     runs = project_runs(db, part["project_id"])
     required = required_copies(merged, runs)
 
-    printed = part["copies_printed"]
-    if STATUS_IDX[new_status] >= PRINTED_IDX:
-        printed = required
-    elif STATUS_IDX[part["status"]] >= PRINTED_IDX:
-        printed = 0
-    if printed > required:
-        abort(400, terr("copies_below_printed"))
-
-    queue_pos = part["queue_pos"]
-    if new_status == "queue" and part["status"] != "queue":
-        m = db.execute("SELECT COALESCE(MAX(queue_pos), 0) m FROM parts").fetchone()
-        queue_pos = m["m"] + 1
-    elif new_status != "queue":
-        queue_pos = None
-
-    done_at = part["done_at"]
-    if printed >= required and not done_at:
-        done_at = now()
-    elif printed < required:
-        done_at = None
+    printed, queue_pos, done_at = compute_part_status(db, part, new_status, runs, required)
 
     old_booked = part["spool_booked_g"] or 0.0
     new_booked = old_booked
@@ -664,6 +1175,7 @@ def update_part(pid):
     printed_delta = printed - part["copies_printed"]
     if merged["spool_id"] and printed_delta:
         delta_g = book_amount(merged["filament_g"], printed_delta)
+        delta_g = max(-new_booked, delta_g)
         apply_booking(db, merged["spool_id"], delta_g)
         new_booked += delta_g
     new_booked = max(0.0, new_booked)
@@ -677,23 +1189,20 @@ def update_part(pid):
          merged["priority"], merged["spool_id"], merged["notes"] or "",
          queue_pos, done_at, round(new_booked, 3), pid),
     )
+    normalize_project_parts(db, part["project_id"], runs)
     db.commit()
-    return jsonify(row_to_dict(db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()))
+    return jsonify(part_with_demand(db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone(), project_graph(db)[3]))
 
 
 @app.post("/api/parts/<int:pid>/print")
 def record_printed_copies(pid):
     db = get_db()
+    db.execute("BEGIN IMMEDIATE")
     part = db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()
     if not part:
         abort(404)
-    data = request.get_json(force=True)
-    try:
-        amount = int(data.get("copies") or 0)
-    except (TypeError, ValueError):
-        amount = 0
-    if amount < 1:
-        abort(400, terr("print_count_invalid"))
+    data = json_object()
+    amount = positive_integer(data.get("copies"))
     required = required_copies(part, project_runs(db, part["project_id"]))
     remaining = required - part["copies_printed"]
     if part["status"] != "queue":
@@ -717,22 +1226,20 @@ def record_printed_copies(pid):
         (printed, new_status, new_queue_pos, done_at, round(new_booked, 3), pid),
     )
     db.commit()
-    return jsonify(row_to_dict(db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()))
+    return jsonify(part_with_demand(db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone(), project_graph(db)[3]))
 
 
 @app.post("/api/parts/<int:pid>/unprint")
 def unprint_copies(pid):
     db = get_db()
+    db.execute("BEGIN IMMEDIATE")
     part = db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()
     if not part:
         abort(404)
     data = request.get_json(silent=True) or {}
-    try:
-        amount = int(data.get("copies", 1))
-    except (TypeError, ValueError):
-        amount = 0
-    if amount < 1:
-        abort(400, terr("unprint_count_invalid"))
+    if not isinstance(data, dict):
+        abort(400, terr("object_required"))
+    amount = positive_integer(data.get("copies", 1))
     printed = part["copies_printed"]
     if amount > printed:
         abort(400, terr("unprint_count_excess", printed=printed))
@@ -757,45 +1264,66 @@ def unprint_copies(pid):
            spool_booked_g=? WHERE id=?""",
         (printed, queue_pos, round(new_booked, 3), pid),
     )
+    normalize_project_parts(db, part["project_id"], project_runs(db, part["project_id"]))
     db.commit()
-    return jsonify(row_to_dict(db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()))
+    return jsonify(part_with_demand(db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone(), project_graph(db)[3]))
 
 
 @app.delete("/api/parts/<int:pid>")
 def delete_part(pid):
     db = get_db()
+    db.execute("BEGIN IMMEDIATE")
     part = db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()
     if not part:
         abort(404)
+    stored = part["file_stored"]
     if part["spool_booked_g"]:
         apply_booking(db, part["spool_id"], -part["spool_booked_g"])
-    if part["file_stored"]:
-        f = FILES_DIR / part["file_stored"]
-        if f.exists():
-            f.unlink()
     db.execute("DELETE FROM parts WHERE id = ?", (pid,))
     db.commit()
+    if stored:
+        f = FILES_DIR / stored
+        if f.exists() and not db.execute("SELECT 1 FROM parts WHERE file_stored = ?", (stored,)).fetchone():
+            f.unlink()
     return jsonify({"ok": True})
 
 
 @app.post("/api/parts/<int:pid>/file")
 def replace_part_file(pid):
     db = get_db()
+    db.execute("BEGIN IMMEDIATE")
     part = db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()
     if not part:
         abort(404)
     f = request.files.get("file")
     if not f or not f.filename:
         abort(400, terr("no_file"))
-    if part["file_stored"]:
-        old = FILES_DIR / part["file_stored"]
-        if old.exists():
-            old.unlink()
+    old_stored = part["file_stored"]
     stored, fname, size = save_upload(f)
     db.execute("UPDATE parts SET file_name = ?, file_stored = ?, file_size = ? WHERE id = ?",
                (fname, stored, size, pid))
     db.commit()
-    return jsonify(row_to_dict(db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()))
+    if old_stored and old_stored != stored \
+            and not db.execute("SELECT 1 FROM parts WHERE file_stored = ?", (old_stored,)).fetchone():
+        (FILES_DIR / old_stored).unlink(missing_ok=True)
+    return jsonify(part_with_demand(db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone(), project_graph(db)[3]))
+
+
+@app.delete("/api/parts/<int:pid>/file")
+def remove_part_file(pid):
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    part = db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()
+    if not part:
+        abort(404)
+    stored = part["file_stored"]
+    if not stored:
+        return jsonify(part_with_demand(part, project_graph(db)[3]))
+    db.execute("UPDATE parts SET file_name = '', file_stored = '', file_size = 0 WHERE id = ?", (pid,))
+    db.commit()
+    if not db.execute("SELECT 1 FROM parts WHERE file_stored = ?", (stored,)).fetchone():
+        (FILES_DIR / stored).unlink(missing_ok=True)
+    return jsonify(part_with_demand(db.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone(), project_graph(db)[3]))
 
 
 @app.get("/api/parts/<int:pid>/file")
@@ -970,17 +1498,19 @@ def reorder_queue():
 
 @app.get("/api/spools")
 def list_spools():
-    rows = get_db().execute(
-        """SELECT s.*,
-                  COUNT(p.id) AS parts_count,
-                  COALESCE(SUM(MAX(p.copies * pr.runs - p.copies_printed, 0) * p.filament_g), 0) AS planned_g
-           FROM spools s
-           LEFT JOIN parts p ON p.spool_id = s.id
-           LEFT JOIN projects pr ON pr.id = p.project_id
-           GROUP BY s.id ORDER BY s.created_at DESC""").fetchall()
+    db = get_db()
+    demand = project_graph(db)[3]
+    planned = {}
+    counts = {}
+    for part in db.execute("SELECT * FROM parts WHERE spool_id IS NOT NULL"):
+        sid = part["spool_id"]
+        counts[sid] = counts.get(sid, 0) + 1
+        planned[sid] = planned.get(sid, 0) + max(0, required_copies(part, demand[part["project_id"]]) - part["copies_printed"]) * part["filament_g"]
     result = []
-    for row in rows:
+    for row in db.execute("SELECT * FROM spools ORDER BY created_at DESC, id DESC"):
         data = row_to_dict(row)
+        data["parts_count"] = counts.get(data["id"], 0)
+        data["planned_g"] = planned.get(data["id"], 0)
         data["available_g"] = (data["remaining_g"] or 0) + max(0, (data["count"] or 1) - 1) * (data["total_g"] or 0)
         data["missing_g"] = max(0, data["planned_g"] - data["available_g"])
         result.append(data)
@@ -1056,7 +1586,7 @@ def delete_spool(sid):
 # ---------------------------------------------------------------- export / import
 
 EXPORT_FORMAT = "printmanager-export"
-EXPORT_VERSION = 4
+EXPORT_VERSION = 5
 
 PART_EXPORT_FIELDS = ["name", "copies", "copies_printed", "status", "time_min", "filament_g", "file_path",
                       "web_url", "file_name", "file_stored", "file_size", "priority",
@@ -1066,6 +1596,9 @@ SPOOL_EXPORT_FIELDS = ["material", "color", "color_hex", "label", "total_g",
 
 
 def _build_export(db, kind, project_ids):
+    if kind != "full":
+        children = project_graph(db)[1]
+        project_ids = sorted(set().union(*(descendant_ids(children, pid) for pid in project_ids)))
     if kind == "full":
         spools = db.execute("SELECT * FROM spools ORDER BY id").fetchall()
         projects = db.execute("SELECT * FROM projects ORDER BY id").fetchall()
@@ -1078,6 +1611,7 @@ def _build_export(db, kind, project_ids):
             f"SELECT * FROM projects WHERE id IN ({','.join('?' * len(project_ids))}) ORDER BY id",
             project_ids).fetchall()
     spool_index = {s["id"]: i for i, s in enumerate(spools)}
+    project_index = {p["id"]: i for i, p in enumerate(projects)}
     manifest = {
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
@@ -1085,6 +1619,10 @@ def _build_export(db, kind, project_ids):
         "created_at": now(),
         "spools": [{k: s[k] for k in SPOOL_EXPORT_FIELDS} for s in spools],
         "projects": [],
+        "project_links": [{"parent_ref": project_index[e["parent_id"]],
+                           "child_ref": project_index[e["child_id"]], "quantity": e["quantity"]}
+                          for e in db.execute("SELECT * FROM project_links ORDER BY parent_id, child_id")
+                          if e["parent_id"] in project_index and e["child_id"] in project_index],
     }
     files = set()
     for pr in projects:
@@ -1145,91 +1683,117 @@ def import_zip():
         manifest = json.loads(z.read("manifest.json"))
     except Exception:
         abort(400, terr("bad_zip"))
+    if not isinstance(manifest, dict):
+        abort(400, terr("bad_zip"))
     if manifest.get("format") != EXPORT_FORMAT:
         abort(400, terr("unknown_format"))
     version = manifest.get("version", 0)
+    if type(version) is not int or version < 1 or not isinstance(manifest.get("projects", []), list) or not isinstance(manifest.get("spools", []), list):
+        abort(400, terr("bad_zip"))
     if version > EXPORT_VERSION:
         abort(400, terr("newer_version"))
 
     db = get_db()
-    if mode == "restore":
-        for r in db.execute("SELECT file_stored FROM parts WHERE file_stored != ''").fetchall():
-            p = FILES_DIR / r["file_stored"]
-            if p.exists():
-                p.unlink()
-        db.execute("DELETE FROM parts")
-        db.execute("DELETE FROM projects")
-        db.execute("DELETE FROM spools")
-
-    spool_map = {}
-    for i, s in enumerate(manifest.get("spools", [])):
-        cur = db.execute(
-            "INSERT INTO spools (material, color, color_hex, label, total_g, remaining_g, count, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (s.get("material") or "PLA", s.get("color") or "unbekannt",
-             s.get("color_hex") or "#888888", s.get("label") or "",
-             float(s.get("total_g") or 0), float(s.get("remaining_g") or 0),
-             max(1, int(s.get("count") or 1)), s.get("created_at") or now()))
-        spool_map[i] = cur.lastrowid
-
-    n_parts = 0
-    for pr in manifest.get("projects", []):
-        name = (pr.get("name") or "Import").strip() or "Import"
-        if mode == "merge" and db.execute(
-                "SELECT 1 FROM projects WHERE name = ?", (name,)).fetchone():
-            name += " (Import)"
-        cur = db.execute(
-            "INSERT INTO projects (name, description, notes, url, runs, archived, created_at) VALUES (?,?,?,?,?,?,?)",
-            (name, pr.get("description") or "", pr.get("notes") or "",
-             pr.get("url") or "", max(1, int(pr.get("runs") or 1)),
-             1 if pr.get("archived") in (1, True, "1", "true") else 0,
-             pr.get("created_at") or now()))
-        proj_id = cur.lastrowid
-        project_run_count = max(1, int(pr.get("runs") or 1))
-        for pt in pr.get("parts", []):
-            status = pt.get("status") if pt.get("status") in STATUSES else "geplant"
-            stored = pt.get("file_stored") or ""
-            if stored:
-                src = None
-                try:
-                    src = z.read(f"files/{stored}")
-                except KeyError:
-                    stored = ""
-                if src is not None:
-                    dest = FILES_DIR / stored
-                    if dest.exists():  # Kollision: neue UUID vergeben
+    paths, old_paths = [], []
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if mode == "restore":
+            old_paths = [FILES_DIR / r["file_stored"] for r in db.execute("SELECT file_stored FROM parts WHERE file_stored != ''")]
+            db.execute("DELETE FROM project_links")
+            db.execute("DELETE FROM parts")
+            db.execute("DELETE FROM projects")
+            db.execute("DELETE FROM spools")
+        spool_map, project_map = {}, {}
+        for i, s in enumerate(manifest.get("spools", [])):
+            cur = db.execute(
+                "INSERT INTO spools (material, color, color_hex, label, total_g, remaining_g, count, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (s.get("material") or "PLA", s.get("color") or "unbekannt",
+                 s.get("color_hex") or "#888888", s.get("label") or "",
+                 float(s.get("total_g") or 0), float(s.get("remaining_g") or 0),
+                 max(1, int(s.get("count") or 1)), s.get("created_at") or now()))
+            spool_map[i] = cur.lastrowid
+        for i, pr in enumerate(manifest.get("projects", [])):
+            base_name = (pr.get("name") or "Import").strip() or "Import"
+            name, suffix = base_name, 1
+            while db.execute("SELECT 1 FROM projects WHERE name=? COLLATE NOCASE", (name,)).fetchone():
+                name = f"{base_name} (Import {suffix})"
+                suffix += 1
+            cur = db.execute(
+                "INSERT INTO projects (name, description, notes, url, runs, archived, created_at) VALUES (?,?,?,?,?,?,?)",
+                (name, pr.get("description") or "", pr.get("notes") or "", pr.get("url") or "",
+                 positive_integer(pr.get("runs", 1)),
+                 1 if pr.get("archived") in (1, True, "1", "true") else 0, pr.get("created_at") or now()))
+            project_map[i] = cur.lastrowid
+        links = manifest.get("project_links", []) if version >= 5 else []
+        if not isinstance(links, list):
+            abort(400, terr("invalid_links"))
+        for edge in links:
+            if not isinstance(edge, dict):
+                abort(400, terr("invalid_links"))
+            parent, child = edge.get("parent_ref"), edge.get("child_ref")
+            if (type(parent) is not int or type(child) is not int or parent not in project_map
+                    or child not in project_map or parent == child):
+                abort(400, terr("invalid_links"))
+            db.execute("INSERT INTO project_links (parent_id, child_id, quantity) VALUES (?,?,?)",
+                       (project_map[parent], project_map[child], positive_integer(edge.get("quantity"))))
+        demand = project_graph(db)[3]
+        n_parts = 0
+        for i, pr in enumerate(manifest.get("projects", [])):
+            proj_id = project_map[i]
+            for pt in pr.get("parts", []):
+                status = pt.get("status") if pt.get("status") in STATUSES else "geplant"
+                stored = pt.get("file_stored") or ""
+                if stored:
+                    if not isinstance(stored, str) or "/" in stored or "\\" in stored or ":" in stored or stored in (".", ".."):
+                        abort(400, terr("bad_zip"))
+                    try:
+                        src = z.read(f"files/{stored}")
+                    except KeyError:
+                        stored = ""
+                    else:
                         stored = f"{uuid.uuid4().hex}{Path(stored).suffix}"
                         dest = FILES_DIR / stored
-                    dest.write_bytes(src)
-            spool_id = spool_map.get(pt.get("spool_ref"))
-            idx = STATUS_IDX[status]
-            copies = max(1, int(pt.get("copies") or 1))
-            required = copies * project_run_count
-            default_printed = required if idx >= PRINTED_IDX else 0
-            copies_printed = max(0, int(pt.get("copies_printed", default_printed) or 0))
-            default_booked = float(pt.get("filament_g") or 0) * copies_printed
-            booked_value = pt.get("spool_booked_g")
-            booked = (float(booked_value) if booked_value is not None else default_booked) if spool_id else 0.0
-            db.execute(
-                """INSERT INTO parts (project_id, name, copies, copies_printed, status, time_min, filament_g,
-                   file_path, web_url, file_name, file_stored, file_size, priority, queue_pos,
-                   spool_id, spool_booked_g, notes, created_at, done_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (proj_id, pt.get("name") or "Teil", copies, copies_printed, status,
-                 float(pt.get("time_min") or 0), float(pt.get("filament_g") or 0),
-                 pt.get("file_path") or "", pt.get("web_url") or "",
-                 pt.get("file_name") or "", stored, int(pt.get("file_size") or 0),
-                 int(pt.get("priority") or 0),
-                 pt.get("queue_pos") if status == "queue" else None,
-                 spool_id, booked, pt.get("notes") or "",
-                 pt.get("created_at") or now(),
-                 pt.get("done_at") if copies_printed >= required else None))
-            n_parts += 1
-    db.commit()
-    return jsonify({"ok": True, "mode": mode,
-                    "projects": len(manifest.get("projects", [])),
-                    "parts": n_parts,
-                    "spools": len(manifest.get("spools", []))})
+                        paths.append(dest)
+                        dest.write_bytes(src)
+                spool_id = spool_map.get(pt.get("spool_ref"))
+                copies = positive_integer(pt.get("copies", 1))
+                required = required_copies({"copies": copies}, demand[proj_id])
+                legacy_required = copies * positive_integer(pr.get("runs", 1))
+                default_printed = (required if version >= 5 else legacy_required) if STATUS_IDX[status] >= PRINTED_IDX else 0
+                copies_printed = max(0, int(pt.get("copies_printed", default_printed) or 0))
+                default_booked = float(pt.get("filament_g") or 0) * copies_printed
+                booked_value = pt.get("spool_booked_g")
+                booked = max(0, float(booked_value) if booked_value is not None else default_booked) if spool_id else 0.0
+                db.execute(
+                    """INSERT INTO parts (project_id, name, copies, copies_printed, status, time_min, filament_g,
+                       file_path, web_url, file_name, file_stored, file_size, priority, queue_pos,
+                       spool_id, spool_booked_g, notes, created_at, done_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (proj_id, pt.get("name") or "Teil", copies, copies_printed, status,
+                     float(pt.get("time_min") or 0), float(pt.get("filament_g") or 0),
+                     pt.get("file_path") or "", pt.get("web_url") or "",
+                     pt.get("file_name") or "", stored, int(pt.get("file_size") or 0),
+                     int(pt.get("priority") or 0), pt.get("queue_pos") if status == "queue" else None,
+                     spool_id, booked, pt.get("notes") or "", pt.get("created_at") or now(),
+                     pt.get("done_at") if copies_printed >= required else None))
+                n_parts += 1
+        normalize_all_parts(db)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        for path in paths:
+            path.unlink(missing_ok=True)
+        if isinstance(exc, (ValueError, TypeError, AttributeError, sqlite3.IntegrityError, OverflowError,
+                            zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, zlib.error)):
+            abort(400, terr("bad_zip"))
+        raise
+    finally:
+        z.close()
+    for path in old_paths:
+        path.unlink(missing_ok=True)
+    return jsonify({"ok": True, "mode": mode, "projects": len(project_map),
+                    "parts": n_parts, "spools": len(spool_map)})
 
 
 # ---------------------------------------------------------------- stats
@@ -1237,35 +1801,26 @@ def import_zip():
 @app.get("/api/stats")
 def stats():
     db = get_db()
-    g1 = db.execute("SELECT COUNT(*) projects FROM projects WHERE COALESCE(archived, 0) = 0").fetchone()
-    g2 = db.execute(
-        """SELECT COUNT(*) parts,
-                  COALESCE(SUM(pt.copies * pr.runs),0) copies,
-                  COALESCE(SUM(MIN(pt.copies_printed, pt.copies * pr.runs)),0) copies_done,
-                  COALESCE(SUM(pt.time_min*pt.copies*pr.runs),0) time_total,
-                  COALESCE(SUM((pt.copies*pr.runs - MIN(pt.copies_printed, pt.copies*pr.runs))*pt.time_min),0) time_open,
-                  COALESCE(SUM(pt.filament_g*pt.copies*pr.runs),0) filament_total,
-                  COALESCE(SUM((pt.copies*pr.runs - MIN(pt.copies_printed, pt.copies*pr.runs))*pt.filament_g),0) filament_open,
-                  COALESCE(SUM(CASE WHEN pt.spool_id IS NULL THEN
-                    (pt.copies*pr.runs - MIN(pt.copies_printed, pt.copies*pr.runs))*pt.filament_g
-                    ELSE 0 END),0) filament_unassigned
-           FROM parts pt JOIN projects pr ON pr.id = pt.project_id
-           WHERE COALESCE(pr.archived, 0) = 0""").fetchone()
+    projects, children, parents, demand = project_graph(db)
+    active_parts = [row_to_dict(p) for p in db.execute("SELECT * FROM parts") if demand[p["project_id"]]]
+    totals = part_totals(active_parts, demand)
+    unassigned = sum(max(0, required_copies(p, demand[p["project_id"]]) - p["copies_printed"]) * p["filament_g"]
+                     for p in active_parts if p["spool_id"] is None)
     g3 = db.execute(
         "SELECT COALESCE(SUM(remaining_g + MAX(count - 1, 0) * total_g),0) remaining, "
         "COALESCE(SUM(total_g * count),0) total FROM spools").fetchone()
     booked = db.execute(
         "SELECT COALESCE(SUM(spool_booked_g),0) s FROM parts WHERE spool_booked_g > 0").fetchone()
     return jsonify({
-        "projects": g1["projects"],
-        "parts": g2["parts"],
-        "copies": g2["copies"],
-        "copies_done": g2["copies_done"],
-        "time_total_min": g2["time_total"],
-        "time_open_min": g2["time_open"],
-        "filament_total_g": g2["filament_total"],
-        "filament_open_g": g2["filament_open"],
-        "filament_unassigned_g": g2["filament_unassigned"],
+        "projects": sum(1 for pid, p in projects.items() if not p["archived"] and not parents[pid]),
+        "parts": totals["parts_count"],
+        "copies": totals["copies_total"],
+        "copies_done": totals["copies_done"],
+        "time_total_min": totals["time_total"],
+        "time_open_min": totals["time_open"],
+        "filament_total_g": totals["filament_total"],
+        "filament_open_g": totals["filament_open"],
+        "filament_unassigned_g": unassigned,
         "spool_remaining_g": g3["remaining"],
         "spool_total_g": g3["total"],
         "filament_booked_g": booked["s"],

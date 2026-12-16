@@ -46,7 +46,7 @@
 <div id="drop-overlay" hidden>
   <div class="drop-box">
     <div class="drop-icon">📥</div>
-    <p data-i18n="drag.hint">STL hier ablegen zum Hochladen</p>
+    <p data-i18n="drag.hint">STL/3MF hier ablegen zum Hochladen</p>
   </div>
 </div>
 
@@ -59,7 +59,7 @@
       <p class="hint" data-i18n="viewer.hint">Drehen: Ziehen &middot; Zoomen: Scrollen</p>
     </div>
     <div class="upload-form">
-      <label><span data-i18n="upload.name">Name</span>
+      <label id="upload-name-label"><span data-i18n="upload.name">Name</span>
         <input type="text" id="upload-name">
       </label>
       <label><span data-i18n="upload.project">Projekt</span>
@@ -72,10 +72,11 @@
       <label><span data-i18n="upload.copies">Kopien</span>
         <input type="number" id="upload-copies" min="1" value="1">
       </label>
-      <label><span data-i18n="upload.spool">Filament/Spule</span>
+      <label id="upload-spool-label"><span data-i18n="upload.spool">Filament/Spule</span>
         <select id="upload-spool"></select>
       </label>
-      <label><span data-i18n="upload.fileName">Dateiname</span> <span id="upload-file-label" class="muted"></span></label>
+      <label id="upload-file-label-row"><span data-i18n="upload.fileName">Dateiname</span> <span id="upload-file-label" class="muted"></span></label>
+      <ul id="upload-file-list" class="upload-file-list" hidden></ul>
       <div class="modal-actions">
         <button id="upload-cancel" class="btn" data-i18n="common.cancel">Abbrechen</button>
         <button id="upload-save" class="btn primary" data-i18n="common.save">Speichern</button>
@@ -112,8 +113,8 @@
     <label><span data-i18n="part.webLink">Web-Link (Printables/Thingiverse)</span> <input type="text" name="web_url" placeholder="https://…"></label>
     <label><span data-i18n="part.notes">Notiz</span> <input type="text" name="notes"></label>
     <label><span data-i18n="part.priority">Priorität</span> <input type="number" name="priority" value="0"></label>
-    <label><span data-i18n="part.stlFile">STL-Datei</span> <span id="part-file-info" class="muted"></span>
-      <input type="file" name="file" accept=".stl">
+    <label><span data-i18n="part.stlFile">Datei (STL/3MF)</span> <span id="part-file-info" class="muted"></span>
+      <input type="file" name="file" accept=".stl,.3mf">
     </label>
     <div id="part-preview" hidden>
       <canvas id="part-canvas"></canvas>

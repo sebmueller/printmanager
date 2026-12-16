@@ -161,6 +161,15 @@ dialog .inline-row select { flex: 1; }
 .upload-preview canvas { width: 340px; height: 300px; display: block; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); }
 #upload-file-label { color: var(--text); }
 
+.upload-file-list {
+  max-height: 180px;
+  overflow: auto;
+  margin: 8px 0;
+  padding-left: 22px;
+  font-size: 13px;
+}
+.upload-file-list li { margin: 2px 0; }
+
 .preview-wrap canvas { width: 640px; height: 480px; display: block; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); max-width: 80vw; }
 #preview-info { margin-top: 8px; }
 

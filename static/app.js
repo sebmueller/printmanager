@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
+import { ThreeMFLoader } from "three/addons/loaders/3MFLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { applyI18n, getLang, setLang, t } from "./i18n.js";
 
@@ -9,13 +10,13 @@ const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-function toast(msg, isError = false) {
+function toast(msg, isError = false, duration = 3000) {
   const el = $("#toast");
   el.textContent = msg;
   el.classList.toggle("error", isError);
   el.hidden = false;
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => { el.hidden = true; }, 3000);
+  toast._t = setTimeout(() => { el.hidden = true; }, duration);
 }
 
 async function api(path, opts = {}) {
@@ -51,6 +52,8 @@ const fmtTime = (min) => {
 const fmtG = (g) => (g || 0) >= 1000 ? `${(g / 1000).toFixed(2)} kg` : `${Math.round(g)} g`;
 const fmtBytes = (b) => b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} kB`;
 
+const requiredCopies = (p) => p.required_copies ?? p.copies * (p.project_runs || 1);
+const openCopies = (p) => Math.max(0, requiredCopies(p) - p.copies_printed);
 const STATUS_KEYS = ["geplant", "queue", "gedruckt", "montiert"];
 const statusLabel = (k) => t("status." + k);
 const statusOptions = (selected) =>
@@ -58,13 +61,29 @@ const statusOptions = (selected) =>
 
 // ---------------------------------------------------------------- 3D viewer
 
-function createViewer(canvas, buffer) {
-  const loader = new STLLoader();
-  const geo = loader.parse(buffer);
-  geo.computeVertexNormals();
-  geo.center();
-
-  const size = new THREE.Box3().setFromBufferAttribute(geo.attributes.position).getSize(new THREE.Vector3());
+function createViewer(canvas, buffer, name = "") {
+  let object, size, triangles;
+  let stlGeo = null, stlMaterial = null;
+  if (/\.3mf$/i.test(name)) {
+    object = new ThreeMFLoader().parse(buffer);
+    const box = new THREE.Box3().setFromObject(object);
+    size = box.getSize(new THREE.Vector3());
+    object.position.sub(box.getCenter(new THREE.Vector3()));
+    triangles = 0;
+    object.traverse((child) => {
+      if (child.isMesh && child.geometry?.attributes?.position) {
+        triangles += (child.geometry.index ? child.geometry.index.count : child.geometry.attributes.position.count) / 3;
+      }
+    });
+  } else {
+    stlGeo = new STLLoader().parse(buffer);
+    stlGeo.computeVertexNormals();
+    stlGeo.center();
+    stlMaterial = new THREE.MeshStandardMaterial({ color: 0xff9a3c, metalness: 0.1, roughness: 0.55 });
+    object = new THREE.Mesh(stlGeo, stlMaterial);
+    size = new THREE.Box3().setFromBufferAttribute(stlGeo.attributes.position).getSize(new THREE.Vector3());
+    triangles = stlGeo.attributes.position.count / 3;
+  }
 
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(window.devicePixelRatio);
@@ -78,9 +97,7 @@ function createViewer(canvas, buffer) {
   const camera = new THREE.PerspectiveCamera(45, w / h, 0.01, maxDim * 100);
   camera.position.set(1.6, 1.2, 1.6).multiplyScalar(maxDim * 0.9);
 
-  const material = new THREE.MeshStandardMaterial({ color: 0xff9a3c, metalness: 0.1, roughness: 0.55 });
-  const mesh = new THREE.Mesh(geo, material);
-  scene.add(mesh);
+  scene.add(object);
 
   const grid = new THREE.GridHelper(maxDim * 2, 10, 0x2e3844, 0x232b36);
   grid.position.y = -size.y / 2;
@@ -103,12 +120,21 @@ function createViewer(canvas, buffer) {
 
   return {
     size,
-    triangles: geo.attributes.position.count / 3,
+    triangles,
     dispose() {
       cancelAnimationFrame(raf);
       controls.dispose();
-      geo.dispose();
-      material.dispose();
+      if (stlGeo) stlGeo.dispose();
+      if (stlMaterial) stlMaterial.dispose();
+      else if (object) {
+        object.traverse((child) => {
+          if (child.isMesh) {
+            child.geometry?.dispose();
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            for (const m of mats) if (m) m.dispose();
+          }
+        });
+      }
       renderer.dispose();
     },
   };
@@ -288,7 +314,7 @@ function attachInlineEditing(view) {
     try {
       await api(`/api/parts/${id}`, { method: "PUT", json: { [field]: value } });
       el.value = value ?? "";
-      if (field === "status") render();
+      if (["status", "copies", "time_min", "filament_g"].includes(field)) render();
     } catch {
       render();
     }
@@ -482,7 +508,7 @@ async function renderParts() {
   ]);
   spoolsCache = spools;
   let list = [...parts];
-  if (partsFilter === "offen") list = list.filter((p) => STATUS_RANK[p.status] <= 1);
+  if (partsFilter === "offen") list = list.filter((p) => openCopies(p) > 0);
   else if (partsFilter !== "alle") list = list.filter((p) => p.status === partsFilter);
 
   const val = (p) => {
@@ -490,8 +516,8 @@ async function renderParts() {
       case "name": return p.name.toLowerCase();
       case "copies": return p.copies;
       case "printed": return p.copies_printed;
-      case "time": return p.time_min * p.copies * (p.project_runs || 1);
-      case "filament": return p.filament_g * p.copies * (p.project_runs || 1);
+      case "time": return p.time_min * requiredCopies(p);
+      case "filament": return p.filament_g * requiredCopies(p);
       case "color": return (p.spool_color || "~").toLowerCase();
       case "status": return STATUS_RANK[p.status];
       case "priority": return p.priority;
@@ -516,9 +542,9 @@ async function renderParts() {
   }
   groups.sort((a, b) => a.name.localeCompare(b.name, getLang() === "de" ? "de" : "en"));
 
-  const open = list.filter((p) => p.copies_printed < p.copies * (p.project_runs || 1));
-  const sumTime = open.reduce((s, p) => s + p.time_min * (p.copies * (p.project_runs || 1) - p.copies_printed), 0);
-  const sumFil = open.reduce((s, p) => s + p.filament_g * (p.copies * (p.project_runs || 1) - p.copies_printed), 0);
+  const open = list.filter((p) => p.copies_printed < requiredCopies(p));
+  const sumTime = open.reduce((s, p) => s + p.time_min * openCopies(p), 0);
+  const sumFil = open.reduce((s, p) => s + p.filament_g * openCopies(p), 0);
   const arrow = (k) => partsSortKey === k ? (partsSortDir === 1 ? " ▲" : " ▼") : "";
 
   const view = $("#view-parts");
@@ -562,11 +588,11 @@ async function renderParts() {
             <input class="inline-input w-name" type="text" data-id="${p.id}" data-field="name" value="${esc(p.name)}">
             ${p.notes ? `<span class="muted" title="${esc(p.notes)}"> 📝</span>` : ""}
           </td>
-          <td class="num"><input class="inline-input w-num" type="number" min="1" step="1" data-id="${p.id}" data-field="copies" value="${p.copies}" title="${t("table.totalCopies")}: ${p.copies * (p.project_runs || 1)}"></td>
-          <td class="num">${p.copies_printed} / ${p.copies * (p.project_runs || 1)}</td>
+          <td class="num"><input class="inline-input w-num" type="number" min="1" step="1" data-id="${p.id}" data-field="copies" value="${p.copies}" title="${t("table.totalCopies")}: ${requiredCopies(p)}"></td>
+          <td class="num">${p.copies_printed} / ${requiredCopies(p)}</td>
           <td><select class="status-sel" data-id="${p.id}">${statusOptions(p.status)}</select></td>
-          <td class="num"><input class="inline-input w-num" type="number" min="0" step="1" data-id="${p.id}" data-field="time_min" value="${p.time_min}" title="${t("table.time")}: ${fmtTime(p.time_min * p.copies * (p.project_runs || 1))}"></td>
-          <td class="num"><input class="inline-input w-num" type="number" min="0" step="0.1" data-id="${p.id}" data-field="filament_g" value="${p.filament_g}" title="${t("table.filament")}: ${fmtG(p.filament_g * p.copies * (p.project_runs || 1))}"></td>
+          <td class="num"><input class="inline-input w-num" type="number" min="0" step="1" data-id="${p.id}" data-field="time_min" value="${p.time_min}" title="${t("table.time")}: ${fmtTime(p.time_min * requiredCopies(p))}"></td>
+          <td class="num"><input class="inline-input w-num" type="number" min="0" step="0.1" data-id="${p.id}" data-field="filament_g" value="${p.filament_g}" title="${t("table.filament")}: ${fmtG(p.filament_g * requiredCopies(p))}"></td>
           <td><select class="status-sel" data-id="${p.id}" data-field="spool_id">${spoolOptions(p.spool_id)}</select></td>
           <td class="num"><input class="inline-input w-prio" type="number" step="1" data-id="${p.id}" data-field="priority" value="${p.priority}"></td>
           <td><div class="actions">
@@ -611,9 +637,14 @@ function openProject(id) {
 let selectedProjectPartIds = new Set();
 
 async function renderProject() {
-  const [project, parts, spools] = await Promise.all([
+  const [project, parts, spools, allProjects] = await Promise.all([
     api(`/api/projects/${currentProjectId}`), api(`/api/parts?project_id=${currentProjectId}`), api("/api/spools"),
+    api("/api/projects?all=1"),
   ]);
+  const childName = (linkId) => project.children.find((e) => e.link_id === linkId)?.name || "";
+  const poolSummary = (p) => t("project.poolSummary", {
+    done: p.copies_done, total: p.copies_total, time: fmtTime(p.time_open), fil: fmtG(p.filament_open),
+  });
   spoolsCache = spools;
   const view = $("#view-project");
   view.innerHTML = `
@@ -627,6 +658,8 @@ async function renderProject() {
       <a class="btn" href="/api/export/project/${project.id}">${t("project.export")}</a>
       <button class="btn danger" id="btn-del-project">${t("project.delete")}</button>
       <button class="btn primary" id="btn-add-part">${t("project.addPart")}</button>
+      <button class="btn" id="btn-slice-all" title="${t("project.sliceAll")}">${t("project.sliceAll")}</button>
+      <span id="slice-all-status" class="muted"></span>
     </div>
     ${project.notes ? `<div class="project-notes">📝 ${esc(project.notes)}</div>` : ""}
     <div class="toolbar">
@@ -634,11 +667,40 @@ async function renderProject() {
         <input class="inline-input w-num" id="project-runs" type="number" min="1" step="1" value="${project.runs}">
       </label>
       <span class="muted">${t("parts.summary", {
-        n: parts.filter((p) => p.copies_printed < p.copies * project.runs).length,
-        time: fmtTime(parts.reduce((s, p) => s + p.time_min * (p.copies * project.runs - Math.min(p.copies_printed, p.copies * project.runs)), 0)),
-        fil: fmtG(parts.reduce((s, p) => s + p.filament_g * (p.copies * project.runs - Math.min(p.copies_printed, p.copies * project.runs)), 0)),
+        n: parts.filter((p) => p.copies_printed < requiredCopies(p)).length,
+        time: fmtTime(parts.reduce((s, p) => s + p.time_min * (requiredCopies(p) - Math.min(p.copies_printed, requiredCopies(p))), 0)),
+        fil: fmtG(parts.reduce((s, p) => s + p.filament_g * (requiredCopies(p) - Math.min(p.copies_printed, requiredCopies(p))), 0)),
       })}</span>
     </div>
+    <p class="muted">${t("project.demandHint", { n: project.effective_runs })}${project.archived ? ` · ${t("project.archived")}` : ""}</p>
+    <p class="muted">${t("project.instanceHint")}</p>
+    <div class="stat-row">
+      <div class="stat"><div class="l">${t("project.ownTotals")}</div><div>${poolSummary(project.own_totals)}</div></div>
+      <div class="stat"><div class="l">${t("project.aggregateTotals")}</div><div>${poolSummary(project)}</div></div>
+    </div>
+    ${project.parents.length ? `<div class="toolbar"><span>${t("project.parents")}</span>${project.parents.map((p) =>
+      `<button class="btn small" data-project-nav="${p.parent_id}">${esc(p.name)}${p.archived ? ` (${t("project.archiveBadge")})` : ""} · ${p.quantity}×</button>`).join("")}</div>` : ""}
+    <h3>${t("project.children")}</h3>
+    <p class="muted">${t("project.archiveHint")}</p>
+    <form id="project-child-form" class="toolbar">
+      <select id="project-child-choice" aria-label="${t("project.chooseChild")}" required>
+        <option value="">${t("project.chooseChild")}</option>
+        ${allProjects.map((p) => `<option value="${p.id}">${esc(p.name)}${p.archived ? ` (${t("project.archiveBadge")})` : ""}</option>`).join("")}
+      </select>
+      <label>${t("project.quantity")} <input class="inline-input w-num" id="project-child-quantity" type="number" min="1" max="2147483647" step="1" value="1" required></label>
+      <button class="btn" type="submit" ${allProjects.length ? "" : "disabled"}>${t("project.addChild")}</button>
+    </form>
+    <div class="subproject-list">
+      ${project.children.map((child) => {
+    const pct = child.copies_total ? Math.round(100 * child.copies_done / child.copies_total) : 0;
+    return `<div class="toolbar">
+        <button class="btn" data-project-nav="${child.child_id}">${esc(child.name)}${child.archived ? ` (${t("project.archiveBadge")})` : ""}</button>
+        <label>${t("project.quantity")} <input class="inline-input w-num" data-child-quantity="${child.link_id}" type="number" min="1" max="2147483647" step="1" value="${child.quantity}" required></label>
+        <span class="muted">${t("dash.card.copies", { done: child.copies_done, total: child.copies_total, pct })}</span>
+        <button class="btn small danger" data-child-remove="${child.link_id}">${t("project.removeChild")}</button>
+      </div>`;}).join("") || `<p class="muted">${t("project.noChildren")}</p>`}
+    </div>
+    <h3>${t("project.ownParts")}</h3>
     <div class="toolbar bulk-toolbar">
       <span id="bulk-selected-count" class="muted"></span>
       <div class="spacer"></div>
@@ -647,6 +709,14 @@ async function renderProject() {
         ${statusOptions("")}
       </select>
       <button class="btn primary" id="bulk-apply" disabled>${t("bulk.apply")}</button>
+      <select id="bulk-spool" aria-label="${t("part.spool")}">
+        <option value="">${t("bulk.chooseSpool")}</option>
+        ${spoolsCache.map((s) =>
+          `<option value="${s.id}">${esc(s.color)} · ${esc(s.material)} (${t("spools.available", { g: fmtG(spoolAvailable(s)) })})</option>`).join("")}
+      </select>
+      <button class="btn" id="bulk-spool-apply" disabled>${t("bulk.assignSpool")}</button>
+      <label class="muted" id="bulk-include-subprojects-label"><input type="checkbox" id="bulk-include-subprojects"> ${t("bulk.includeSubprojects")}</label>
+      <button class="btn danger" id="bulk-delete-parts" disabled>${t("bulk.deleteParts")}</button>
     </div>
     <table>
       <thead><tr>
@@ -663,11 +733,11 @@ async function renderProject() {
             <input class="inline-input w-name" type="text" data-id="${p.id}" data-field="name" value="${esc(p.name)}">
             ${p.notes ? `<span class="muted" title="${esc(p.notes)}"> 📝</span>` : ""}
           </td>
-          <td class="num"><input class="inline-input w-num" type="number" min="1" step="1" data-id="${p.id}" data-field="copies" value="${p.copies}" title="${t("table.totalCopies")}: ${p.copies * project.runs}"></td>
-          <td class="num">${p.copies_printed} / ${p.copies * project.runs}</td>
+          <td class="num"><input class="inline-input w-num" type="number" min="1" step="1" data-id="${p.id}" data-field="copies" value="${p.copies}" title="${t("table.totalCopies")}: ${requiredCopies(p)}"></td>
+          <td class="num">${p.copies_printed} / ${requiredCopies(p)}</td>
           <td><select class="status-sel" data-id="${p.id}">${statusOptions(p.status)}</select></td>
-          <td class="num"><input class="inline-input w-num" type="number" min="0" step="1" data-id="${p.id}" data-field="time_min" value="${p.time_min}" title="${t("table.time")}: ${fmtTime(p.time_min * p.copies * project.runs)}"></td>
-          <td class="num"><input class="inline-input w-num" type="number" min="0" step="0.1" data-id="${p.id}" data-field="filament_g" value="${p.filament_g}" title="${t("table.filament")}: ${fmtG(p.filament_g * p.copies * project.runs)}"></td>
+          <td class="num"><input class="inline-input w-num" type="number" min="0" step="1" data-id="${p.id}" data-field="time_min" value="${p.time_min}" title="${t("table.time")}: ${fmtTime(p.time_min * requiredCopies(p))}"></td>
+          <td class="num"><input class="inline-input w-num" type="number" min="0" step="0.1" data-id="${p.id}" data-field="filament_g" value="${p.filament_g}" title="${t("table.filament")}: ${fmtG(p.filament_g * requiredCopies(p))}"></td>
           <td><select class="status-sel" data-id="${p.id}" data-field="spool_id">${spoolOptions(p.spool_id)}</select></td>
           <td class="num"><input class="inline-input w-prio" type="number" step="1" data-id="${p.id}" data-field="priority" value="${p.priority}"></td>
           <td><div class="actions">
@@ -685,6 +755,43 @@ async function renderProject() {
       </tbody>
     </table>
     ${parts.length ? "" : `<div class="empty">${t("project.empty")}</div>`}`;
+  view.querySelectorAll("[data-project-nav]").forEach((btn) =>
+    btn.addEventListener("click", () => openProject(+btn.dataset.projectNav)));
+  $("#project-child-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = e.target.querySelector("button");
+    btn.disabled = true;
+    try {
+      await api(`/api/projects/${project.id}/subprojects`, { json: {
+        source_id: +$("#project-child-choice").value, quantity: $("#project-child-quantity").value,
+      } });
+    } catch {
+    } finally {
+      await render();
+    }
+  });
+  view.querySelectorAll("[data-child-quantity]").forEach((input) =>
+    input.addEventListener("change", async () => {
+      if (!input.reportValidity()) return;
+      input.disabled = true;
+      try {
+        await api(`/api/projects/${project.id}/subprojects/${input.dataset.childQuantity}`, { method: "PUT", json: { quantity: input.value } });
+      } catch {
+      } finally {
+        await render();
+      }
+    }));
+  view.querySelectorAll("[data-child-remove]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      if (!confirm(t("project.confirmRemoveChild", { name: childName(+btn.dataset.childRemove) }))) return;
+      btn.disabled = true;
+      try {
+        await api(`/api/projects/${project.id}/subprojects/${btn.dataset.childRemove}`, { method: "DELETE" });
+      } catch {
+      } finally {
+        await render();
+      }
+    }));
   $("#btn-back").addEventListener("click", () => showView("dashboard"));
   $("#btn-add-part").addEventListener("click", () => openPartModal(null));
   $("#btn-edit-project").addEventListener("click", () => openProjectModal(project));
@@ -694,19 +801,30 @@ async function renderProject() {
     showView("dashboard");
   });
   $("#project-runs").addEventListener("change", async (e) => {
-    const runs = Math.max(1, parseInt(e.target.value) || 1);
-    await api(`/api/projects/${project.id}`, { method: "PUT", json: { runs } });
-    render();
+    if (!e.target.reportValidity()) return;
+    try {
+      await api(`/api/projects/${project.id}`, { method: "PUT", json: { runs: e.target.value } });
+    } catch {
+    } finally {
+      await render();
+    }
   });
   const selectAll = $("#project-select-all");
   const bulkStatus = $("#bulk-status");
   const bulkApply = $("#bulk-apply");
+  const bulkSpool = $("#bulk-spool");
+  const bulkSpoolApply = $("#bulk-spool-apply");
+  const bulkDeleteParts = $("#bulk-delete-parts");
+  const includeSubprojects = $("#bulk-include-subprojects");
   const updateBulkSelection = () => {
     const selectedCount = parts.filter((p) => selectedProjectPartIds.has(p.id)).length;
     $("#bulk-selected-count").textContent = t("bulk.selected", { count: selectedCount });
     selectAll.checked = parts.length > 0 && selectedCount === parts.length;
     selectAll.indeterminate = selectedCount > 0 && selectedCount < parts.length;
-    bulkApply.disabled = selectedCount === 0 || !bulkStatus.value;
+    const recursive = includeSubprojects.checked;
+    bulkApply.disabled = (selectedCount === 0 && !recursive) || !bulkStatus.value;
+    bulkSpoolApply.disabled = (selectedCount === 0 && !recursive) || !bulkSpool.value;
+    bulkDeleteParts.disabled = selectedCount === 0;
   };
   selectAll.addEventListener("change", () => {
     for (const part of parts) {
@@ -724,22 +842,90 @@ async function renderProject() {
       updateBulkSelection();
     }));
   bulkStatus.addEventListener("change", updateBulkSelection);
+  bulkSpool.addEventListener("change", updateBulkSelection);
   bulkApply.addEventListener("click", async () => {
     const ids = parts.filter((p) => selectedProjectPartIds.has(p.id)).map((p) => p.id);
-    if (!ids.length || !bulkStatus.value) return;
+    if (ids.length === 0 && !includeSubprojects.checked) return;
+    if (!bulkStatus.value) return;
     bulkApply.disabled = true;
     try {
-      for (const id of ids) {
-        await api(`/api/parts/${id}`, { method: "PUT", json: { status: bulkStatus.value } });
+      if (includeSubprojects.checked) {
+        const res = await api(`/api/projects/${project.id}/tree-bulk`, { json: { status: bulkStatus.value } });
+        toast(t("bulk.updated", { count: res.changed }));
+      } else {
+        for (const id of ids) {
+          await api(`/api/parts/${id}`, { method: "PUT", json: { status: bulkStatus.value } });
+        }
+        toast(t("bulk.updated", { count: ids.length }));
       }
       selectedProjectPartIds.clear();
-      toast(t("bulk.updated", { count: ids.length }));
+      await renderProject();
+    } catch {
+      await renderProject();
+    }
+  });
+  bulkSpoolApply.addEventListener("click", async () => {
+    const ids = parts.filter((p) => selectedProjectPartIds.has(p.id)).map((p) => p.id);
+    if (ids.length === 0 && !includeSubprojects.checked) return;
+    if (!bulkSpool.value) return;
+    bulkSpoolApply.disabled = true;
+    try {
+      if (includeSubprojects.checked) {
+        const res = await api(`/api/projects/${project.id}/tree-bulk`, { json: { spool_id: +bulkSpool.value } });
+        toast(t("bulk.spoolAssigned", { count: res.changed }));
+      } else {
+        for (const id of ids) {
+          await api(`/api/parts/${id}`, { method: "PUT", json: { spool_id: +bulkSpool.value } });
+        }
+        toast(t("bulk.spoolAssigned", { count: ids.length }));
+      }
+      selectedProjectPartIds.clear();
+      await renderProject();
+    } catch {
+      await renderProject();
+    }
+  });
+  bulkDeleteParts.addEventListener("click", async () => {
+    const ids = parts.filter((p) => selectedProjectPartIds.has(p.id)).map((p) => p.id);
+    if (!ids.length) return;
+    if (!confirm(t("bulk.deletePartsConfirm", { count: ids.length }))) return;
+    bulkDeleteParts.disabled = true;
+    try {
+      for (const id of ids) {
+        await api(`/api/parts/${id}`, { method: "DELETE" });
+      }
+      selectedProjectPartIds.clear();
+      toast(t("bulk.partsDeleted", { count: ids.length }));
       await renderProject();
     } catch {
       await renderProject();
     }
   });
   updateBulkSelection();
+  const sliceAllBtn = $("#btn-slice-all");
+  const sliceAllStatus = $("#slice-all-status");
+  sliceAllBtn.addEventListener("click", async () => {
+    const targets = parts.filter((p) => p.file_stored);
+    if (!targets.length) { toast(t("slice.noFiles"), true); return; }
+    sliceAllBtn.disabled = true;
+    let ok = 0, fail = 0;
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        sliceAllStatus.textContent = t("slice.progress", { i: i + 1, n: targets.length });
+        try {
+          await api(`/api/parts/${targets[i].id}/slice`, { json: {} });
+          ok++;
+        } catch {
+          fail++;
+        }
+      }
+      sliceAllStatus.textContent = t("slice.allDone", { ok, fail });
+      toast(t("slice.allDone", { ok, fail }));
+    } finally {
+      sliceAllBtn.disabled = false;
+      await renderProject();
+    }
+  });
   attachInlineEditing(view);
   view.querySelectorAll("[data-act]").forEach((btn) =>
     btn.addEventListener("click", () => partAction(btn.dataset.act, +btn.dataset.id)));
@@ -778,7 +964,7 @@ let queueSearch = "";
 
 async function renderQueue() {
   const parts = await api("/api/parts?status=queue");
-  const projects = await api("/api/projects");
+  const projects = await api("/api/projects?all=1");
   const pname = (id) => projects.find((p) => p.id === id)?.name || "?";
   const view = $("#view-queue");
   view.innerHTML = `
@@ -790,8 +976,8 @@ async function renderQueue() {
     </div>
     <div id="queue-list">
     ${parts.map((p, i) => {
-    const total = p.copies * (p.project_runs || 1);
-    const remaining = total - p.copies_printed;
+    const total = requiredCopies(p);
+    const remaining = openCopies(p);
     return `
       <div class="queue-item" data-id="${p.id}" data-search="${esc((p.name + " " + pname(p.project_id)).toLowerCase())}">
         <div class="pos">${i + 1}</div>
@@ -984,12 +1170,12 @@ function disposePartViewer() {
   $("#part-file-info").textContent = "";
 }
 
-async function showPartPreview(fileOrBuffer) {
+async function showPartPreview(fileOrBuffer, name = "") {
   const canvas = $("#part-canvas");
   try {
     disposePartViewer();
     const buffer = fileOrBuffer instanceof ArrayBuffer ? fileOrBuffer : await fileOrBuffer.arrayBuffer();
-    partViewer = createViewer(canvas, buffer);
+    partViewer = createViewer(canvas, buffer, name);
     $("#part-preview").hidden = false;
   } catch {
     toast(t("upload.stlReadFail"), true);
@@ -1000,7 +1186,7 @@ async function openPartModal(part = null, projectId = null) {
   const form = $("#part-form");
   form.reset();
   $("#part-modal-title").textContent = t(part ? "part.titleEdit" : "part.titleNew");
-  const [projects, spools] = await Promise.all([api("/api/projects"), api("/api/spools")]);
+  const [projects, spools] = await Promise.all([api("/api/projects?all=1"), api("/api/spools")]);
   projectsCache = projects;
   spoolsCache = spools;
   fillSpoolSelect(form.spool_id, part?.spool_id);
@@ -1026,13 +1212,13 @@ async function openPartModal(part = null, projectId = null) {
   if (part?.file_stored) {
     $("#part-file-info").textContent =
       t("part.fileExisting", { name: part.file_name, size: fmtBytes(part.file_size) });
-    showPartPreview(await loadFileBuffer(part.id));
+    showPartPreview(await loadFileBuffer(part.id), part.file_name);
   }
   form.file.onchange = () => {
     const f = form.file.files[0];
     if (!f) return;
     $("#part-file-info").textContent = t("part.fileNew", { name: f.name, size: fmtBytes(f.size) });
-    showPartPreview(f);
+    showPartPreview(f, f.name);
   };
   form.onsubmit = async (e) => {
     e.preventDefault();
@@ -1194,7 +1380,7 @@ async function openPreview(part) {
     const buffer = await loadFileBuffer(part.id);
     dlg.showModal();
     await new Promise((r) => requestAnimationFrame(r));
-    const viewer = createViewer(canvas, buffer);
+    const viewer = createViewer(canvas, buffer, part.file_name);
     const loc = getLang() === "de" ? "de-DE" : "en-US";
     $("#preview-info").textContent = t("preview.dims", {
       x: viewer.size.x.toFixed(1),
@@ -1213,18 +1399,33 @@ async function openPreview(part) {
 // ---------------------------------------------------------------- upload
 
 let uploadFile = null;
+let uploadFiles = [];
+let uploadSaving = false;
+let uploadOpening = false;
+
+function resetUploadModal() {
+  $("#upload-modal h2").textContent = t("upload.title");
+  $("#upload-name-label").hidden = false;
+  $("#upload-spool-label").hidden = false;
+  $("#upload-file-label-row").hidden = false;
+  $("#upload-file-list").hidden = true;
+  $("#upload-file-list").innerHTML = "";
+  document.querySelector("#upload-modal .upload-preview").hidden = false;
+}
 
 async function openUploadModal(file) {
-  if (!/\.stl$/i.test(file.name)) {
+  if (!/\.(stl|3mf)$/i.test(file.name)) {
     toast(t("upload.onlyStl"), true);
     return;
   }
-  const [projects, spools] = await Promise.all([api("/api/projects"), api("/api/spools")]);
+  const [projects, spools] = await Promise.all([api("/api/projects?all=1"), api("/api/spools")]);
   projectsCache = projects;
   spoolsCache = spools;
   uploadFile = file;
+  uploadFiles = [];
+  resetUploadModal();
   $("#upload-file-label").textContent = `${file.name} (${fmtBytes(file.size)})`;
-  $("#upload-name").value = file.name.replace(/\.stl$/i, "");
+  $("#upload-name").value = file.name.replace(/\.(stl|3mf)$/i, "");
   $("#upload-copies").value = 1;
   $("#upload-new-project-name").hidden = true;
   $("#upload-new-project-name").value = "";
@@ -1237,14 +1438,44 @@ async function openUploadModal(file) {
 async function renderUploadPreview() {
   const canvas = $("#upload-canvas");
   try {
-    const buffer = await uploadFile.arrayBuffer();
+    const file = uploadFile;
+    const buffer = await file.arrayBuffer();
+    if (file !== uploadFile || !$("#upload-modal").open) return;
     if (uploadViewer) uploadViewer.dispose();
-    uploadViewer = createViewer(canvas, buffer);
+    uploadViewer = createViewer(canvas, buffer, uploadFile.name);
   } catch {
     toast(t("upload.stlReadFail"), true);
   }
 }
 let uploadViewer = null;
+
+async function openBatchUploadModal(files) {
+  const [projects, spools] = await Promise.all([api("/api/projects?all=1"), api("/api/spools")]);
+  projectsCache = projects;
+  spoolsCache = spools;
+  uploadFiles = files;
+  uploadFile = null;
+  $("#upload-modal h2").textContent = t("upload.titleMulti");
+  $("#upload-file-list").innerHTML = files.map((f) =>
+    `<li>${esc(f.name)} <span class="muted">(${fmtBytes(f.size)}${/\.zip$/i.test(f.name) ? ` – ${t("upload.zipHint")}` : ""})</span></li>`
+  ).join("");
+  $("#upload-file-list").hidden = false;
+  $("#upload-file-label-row").hidden = true;
+  $("#upload-name-label").hidden = true;
+  $("#upload-spool-label").hidden = true;
+  $("#upload-copies").value = 1;
+  $("#upload-new-project-name").hidden = true;
+  $("#upload-new-project-name").value = "";
+  $("#upload-spool").innerHTML = spoolOptions("");
+  fillProjectSelect($("#upload-project"), currentView === "project" ? currentProjectId : "");
+  const firstModel = files.find((f) => /\.(stl|3mf)$/i.test(f.name));
+  document.querySelector("#upload-modal .upload-preview").hidden = !firstModel;
+  $("#upload-modal").showModal();
+  if (firstModel) {
+    uploadFile = firstModel;
+    renderUploadPreview();
+  }
+}
 
 $("#upload-new-project").addEventListener("click", () => {
   const inp = $("#upload-new-project-name");
@@ -1264,36 +1495,69 @@ $("#upload-cancel").addEventListener("click", () => {
 $("#upload-modal").addEventListener("close", () => {
   if (uploadViewer) { uploadViewer.dispose(); uploadViewer = null; }
   uploadFile = null;
+  uploadFiles = [];
+  resetUploadModal();
+});
+
+$("#upload-modal").addEventListener("cancel", (e) => {
+  if (uploadSaving) e.preventDefault();
 });
 
 $("#upload-save").addEventListener("click", async () => {
-  let projectId = +$("#upload-project").value || 0;
-  const nameInput = $("#upload-new-project-name");
-  const newName = nameInput.hidden ? "" : nameInput.value.trim();
-  if (newName) {
-    const existing = projectsCache.find((p) => p.name.toLowerCase() === newName.toLowerCase());
-    if (existing) {
-      projectId = existing.id;
-      toast(t("upload.projectExistsUsed", { name: existing.name }));
-    } else {
-      const p = await api("/api/projects", { json: { name: newName } });
-      projectId = p.id;
+  if (uploadSaving || (!uploadFile && !uploadFiles.length)) return;
+  uploadSaving = true;
+  const controls = [...$("#upload-modal").querySelectorAll("input, select, button")];
+  controls.forEach((control) => { control.disabled = true; });
+  try {
+    let projectId = +$("#upload-project").value || 0;
+    const nameInput = $("#upload-new-project-name");
+    const newName = nameInput.hidden ? "" : nameInput.value.trim();
+    if (newName) {
+      const existing = projectsCache.find((p) => p.name.toLowerCase() === newName.toLowerCase());
+      if (existing) {
+        projectId = existing.id;
+        toast(t("upload.projectExistsUsed", { name: existing.name }));
+      } else {
+        const p = await api("/api/projects", { json: { name: newName } });
+        projectsCache.push(p);
+        projectId = p.id;
+      }
+      fillProjectSelect($("#upload-project"), projectId);
+      nameInput.hidden = true;
+      nameInput.value = "";
     }
+    if (!projectId) { toast(t("upload.chooseProject"), true); return; }
+    const fd = new FormData();
+    fd.append("project_id", projectId);
+    fd.append("copies", $("#upload-copies").value || 1);
+    let message = t("upload.saved");
+    let skipped = false;
+    if (uploadFiles.length) {
+      for (const f of uploadFiles) fd.append("files", f);
+      const res = await api("/api/parts/batch", { method: "POST", body: fd });
+      message = t("upload.batchSaved", { n: res.created.length });
+      skipped = res.skipped.length > 0;
+      if (skipped) {
+        message += `; ${t("upload.batchSkipped", { n: res.skipped.length })}: `;
+        message += res.skipped.slice(0, 3).map((s) => `${s.name}: ${s.message}`).join("; ");
+        if (res.skipped.length > 3) message += " …";
+      }
+    } else {
+      fd.append("name", $("#upload-name").value.trim() || uploadFile.name);
+      const spoolId = $("#upload-spool").value;
+      if (spoolId) fd.append("spool_id", spoolId);
+      fd.append("file", uploadFile);
+      await api("/api/parts", { method: "POST", body: fd });
+    }
+    $("#upload-modal").close();
+    toast(message, skipped, skipped ? 12000 : 3000);
+    if (currentView === "project" && projectId !== currentProjectId) showView("dashboard");
+    else render();
+  } catch {
+  } finally {
+    uploadSaving = false;
+    controls.forEach((control) => { control.disabled = false; });
   }
-  if (!projectId) { toast(t("upload.chooseProject"), true); return; }
-  const fd = new FormData();
-  fd.append("project_id", projectId);
-  fd.append("name", $("#upload-name").value.trim() || uploadFile.name);
-  fd.append("copies", $("#upload-copies").value || 1);
-  const spoolId = $("#upload-spool").value;
-  if (spoolId) fd.append("spool_id", spoolId);
-  fd.append("file", uploadFile);
-  await api("/api/parts", { method: "POST", body: fd });
-  $("#upload-modal").close();
-  if (uploadViewer) { uploadViewer.dispose(); uploadViewer = null; }
-  toast(t("upload.saved"));
-  if (currentView === "project" && +$("#upload-project").value !== currentProjectId) showView("dashboard");
-  else render();
 });
 
 // global drag & drop
@@ -1308,12 +1572,28 @@ window.addEventListener("dragover", (e) => e.preventDefault());
 window.addEventListener("dragleave", () => {
   if (--dragDepth <= 0) { dragDepth = 0; $("#drop-overlay").hidden = true; }
 });
-window.addEventListener("drop", (e) => {
+window.addEventListener("drop", async (e) => {
   e.preventDefault();
   dragDepth = 0;
   $("#drop-overlay").hidden = true;
-  const file = [...(e.dataTransfer.files || [])][0];
-  if (file) openUploadModal(file);
+  if (uploadOpening || $("#upload-modal").open) return;
+  const files = [...(e.dataTransfer.files || [])];
+  if (!files.length) return;
+  if (!files.some((f) => /\.(stl|3mf|zip)$/i.test(f.name))) {
+    toast(t("upload.onlyStl"), true);
+    return;
+  }
+  uploadOpening = true;
+  try {
+    if (files.length === 1 && /\.(stl|3mf)$/i.test(files[0].name)) {
+      await openUploadModal(files[0]);
+    } else {
+      await openBatchUploadModal(files);
+    }
+  } catch {
+  } finally {
+    uploadOpening = false;
+  }
 });
 
 // ---------------------------------------------------------------- init
